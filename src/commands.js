@@ -257,6 +257,8 @@ function systemPromptFor(from, context = {}) {
 
   if (ROMANTIC && ROMANTIC_PROMPT && context.chatKind === "business") {
     const stage = Number(context.stage) || STAGE.TALK
+    const replies = Number(context.replies) || 0
+    const early = replies < MIN_REPLIES_BEFORE_INVITE
     const status =
       stage >= STAGE.SEX_AGREED
         ? "Встреча назначена, и вы уже договорились, что она останется. Держи этот уровень: говори как с женщиной, которая уже согласилась. Приглашение заново не отправляй."
@@ -268,7 +270,9 @@ function systemPromptFor(from, context = {}) {
               ? "От встречи уже отказались. Тему не закрывай: через две-три реплики позови снова с другим вариантом."
               : stage === STAGE.FLIRT_MUTUAL
                 ? "Взаимный флирт уже идёт. Не топчись: пора звать на встречу с конкретным днём и временем."
-                : "Активного приглашения в сохранённом состоянии нет. Учитывай историю, в том числе ручные сообщения владельца."
+                : early
+                  ? `Вы только начали: это её реплика номер ${replies}. На встречу пока не зови, разговаривай и зацепись за деталь.`
+                  : "Активного приглашения в сохранённом состоянии нет. Разговор уже идёт, пора звать на встречу."
     parts.push(ROMANTIC_PROMPT, status)
   } else if (context.chatKind === "business") {
     parts.push(STYLE_PROMPT || FALLBACK_STYLE)
@@ -500,28 +504,44 @@ async function callWithFallback(history, systemPrompt = SYSTEM_PROMPT, hooks = {
   return fail()
 }
 
+// Сколько её реплик должно пройти, прежде чем звать на встречу.
+// Приглашение в первом-втором сообщении выглядит как автоответчик: живой
+// человек сначала разговаривает. Считаем только реплики собеседницы.
+// 3 значит: первая и вторая реплики - разговор, на третьей уже можно звать.
+const MIN_REPLIES_BEFORE_INVITE = Number(process.env.MIN_REPLIES_BEFORE_INVITE) || 3
+
+// Сколько её реплик уже было в этой переписке (после последнего сброса).
+// Текущая реплика к этому моменту уже записана, поэтому она входит в счёт.
+function userReplyCount(chatKey) {
+  return recentMessages(chatKey, BUSINESS_HISTORY).filter((m) => m.senderType === "user").length
+}
+
 async function generateReply(chatKey, chatType, from, signal) {
   const business = chatType === "business"
   const history = recentMessages(chatKey, business ? BUSINESS_HISTORY : MAX_HISTORY)
   const romantic = business && ROMANTIC && ROMANTIC_PROMPT
   const stage = getStage(chatKey)
+  // Текущая реплика уже записана в историю и входит в счёт.
+  const replies = userReplyCount(chatKey)
   const previous = business
     ? history.findLast((message) => message.senderType !== "user")?.content
     : null
   const comparable = (text) => text.toLowerCase().replace(/[\s.!?,)]+$/u, "").trim()
   const result = await callWithFallback(
     history,
-    systemPromptFor(from, { chatKind: chatType, stage }),
+    systemPromptFor(from, { chatKind: chatType, stage, replies }),
     {
       business,
       signal,
       validate: (answer) => {
         const reply = romantic ? parseRomanticReply(answer) : isReadyReply(answer) && { text: answer }
+        if (!reply) return false
         // На этапе «приглашение отправлено» повтор запрещён, но на этапе
         // отказа и на назначенной встрече приглашение снова допустимо.
-        const inviteBlocked = stage === STAGE.INVITED && reply?.action === "invite"
-        return Boolean(reply) && !inviteBlocked &&
-          (!reply.text || !previous || comparable(reply.text) !== comparable(previous))
+        if (stage === STAGE.INVITED && reply.action === "invite") return false
+        // Рано звать: пусть модель сначала поговорит.
+        if (reply.action === "invite" && replies < MIN_REPLIES_BEFORE_INVITE) return false
+        return !reply.text || !previous || comparable(reply.text) !== comparable(previous)
       },
     },
   )

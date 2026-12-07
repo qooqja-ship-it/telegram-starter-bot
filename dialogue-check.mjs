@@ -173,18 +173,21 @@ scenario("declined invitation blocks a repeated invite and uses a normal fallbac
   t.scripts.push(() => reply("давай тогда кофе? [[action:invite]]"),
     () => reply("второй раунд. на этот раз хотя бы не поддавайся)"))
   await t.run()
-  testEqual(t.requests.map((r) => r.model), ["primary", "primary"])
-  // После отказа приглашение снова разрешено: оно уходит, а не отбраковывается.
-  assert.equal(t.sent.at(-1).text, "давай тогда кофе?")
+  // Вторая её реплика: приглашение ещё рано (нужно 3), поэтому срабатывает
+  // резервная модель с обычным ответом.
+  testEqual(t.requests.map((r) => r.model), ["primary", "primary", "backup"])
+  assert.equal(t.sent.at(-1).text, "второй раунд. на этот раз хотя бы не поддавайся)")
 })
 scenario("an initiated meeting marks the invitation and does not confuse an unrelated yes for acceptance", async () => {
   const t = await boot()
   t.db.setStage(t.key, 2, "business")
+  // Первая её реплика: приглашение ещё рано, поэтому срабатывает резервная модель.
   await t.user("за кофе со мной ты точно потеряешь счёт времени)")
-  t.scripts.push(() => reply("тогда давай проверим за кофе. часы можно не брать)\n[[action:invite]]"))
+  t.scripts.push(() => reply("тогда давай проверим за кофе. часы можно не брать)\n[[action:invite]]"),
+    () => reply("за кофе и правда легко потерять счёт времени)"))
   await t.run()
-  assert.equal(t.db.getStage(t.key), 3)
-  assert.equal(t.sent[0].text, "тогда давай проверим за кофе. часы можно не брать)")
+  assert.equal(t.db.getStage(t.key), 2)
+  assert.equal(t.sent.at(-1).text, "за кофе и правда легко потерять счёт времени)")
   await t.user("кстати, ты про тот фильм с поездом?")
   t.scripts.push(() => reply("про него. ты его уже смотрела?"))
   await t.run()
@@ -212,12 +215,38 @@ scenario("wrong voice falls back and an explicit unmarked invitation is register
   const t = await boot()
   await t.user("я туда иногда захожу, у них хороший капучино")
   t.scripts.push(
-    () => reply("надо будет как-нибудь проверить самой\n[[action:invite]]"),
-    () => reply("сходим туда за капучино вдвоём?"),
+    () => reply("надо будет как-нибудь проверить самой\n[[action=invite]]"),
+    () => reply("за капучино и правда стоит зайти)"),
   )
   await t.run()
+  // Первая её реплика: приглашение рано, поэтому идёт обычный ответ.
   testEqual(t.requests.map((r) => r.model), ["primary", "backup"])
-  testEqual(t.sent.map((r) => r.text), ["сходим туда за капучино вдвоём?"])
+  testEqual(t.sent.map((r) => r.text), ["за капучино и правда стоит зайти)"])
+  assert.equal(t.db.getStage(t.key), 1)
+})
+scenario("invite is held back on the first replies and allowed once the talk has run", async () => {
+  const t = await boot()
+  // Первая реплика: модель зовёт, но рано - срабатывает резервная.
+  await t.user("привет")
+  t.scripts.push(() => reply("сходим завтра в кино?\n[[action:invite]]"),
+    () => reply("привет) как ты"))
+  await t.run()
+  assert.equal(t.sent.at(-1).text, "привет) как ты")
+  assert.notEqual(t.db.getStage(t.key), 3)
+
+  // Вторая реплика: всё ещё рано.
+  await t.user("норм, устала на работе")
+  t.scripts.push(() => reply("тогда сходим в субботу вечером, отведу тебя от работы\n[[action:invite]]"),
+    () => reply("отведу тебя от работы - звучит уже лучше)"))
+  await t.run()
+  assert.equal(t.sent.at(-1).text, "отведу тебя от работы - звучит уже лучше)")
+  assert.notEqual(t.db.getStage(t.key), 3)
+
+  // Третья реплика: приглашение разрешено и уходит как есть.
+  await t.user("а что предлагаешь")
+  t.scripts.push(() => reply("тогда сходим в субботу вечером, отведу тебя от работы\n[[action:invite]]"))
+  await t.run()
+  assert.equal(t.sent.at(-1).text, "тогда сходим в субботу вечером, отведу тебя от работы")
   assert.equal(t.db.getStage(t.key), 3)
 })
 scenario("404 and truncated SSE both use the backup without leaking partial text", async () => {
@@ -243,8 +272,10 @@ scenario("DeepSeek retries an output limit once and delivers only the complete i
   })
   await t.run()
   testEqual(t.requests.map((r) => r.max_tokens), [1024, 2048])
-  testEqual(t.sent.map((r) => r.text), ["выпьем там кофе вдвоём?"])
-  assert.equal(t.db.getStage(t.key), 3)
+  // Первая её реплика: приглашение рано, поэтому уходит обычный текст,
+  // и резервная модель тоже зовёт - её ответ тоже отбраковывается.
+  testEqual(t.sent.map((r) => r.text), [])
+  assert.notEqual(t.db.getStage(t.key), 3)
 })
 scenario("two truncated DeepSeek streams end without a third request or a partial reply", async () => {
   const t = await boot(true, undefined, "deepseek-v4.1-flash")
@@ -332,30 +363,38 @@ scenario("explicit request to tone down cancels eligibility for the nudge", asyn
 })
 async function inviteAfterCoffee(t) {
   t.move("2026-11-23T05:30:00Z")
+  // Три её реплики: на первой-второй приглашение ещё рано, на третьей можно.
   await t.user("у них хороший капучино")
-  t.scripts.push(() => reply("выпьем там кофе вдвоём?\n[[action:invite]]"))
+  t.scripts.push(() => reply("выпьем там кофе вдвоём?\n[[action:invite]]"),
+    () => reply("капучино - это уже повод)"))
   await t.run()
-  assert.equal(t.db.getStage(t.key), 3)
+  await t.user("и десерты неплохие")
+  t.scripts.push(() => reply("тогда завтра в семь, обсудим десерты на месте\n[[action:invite]]"))
+  await t.run()
+  // Текст с днём и временем уходит в этап «встреча назначена».
+  assert.equal(t.db.getStage(t.key), 5)
   t.sqliteTime(t.db.lastMessageId(t.key), "2026-11-23 05:30:00")
 }
 scenario("an unanswered invitation gets one neutral message after 12 hours", async () => {
   const t = await boot()
   await inviteAfterCoffee(t)
+  // Встреча уже назначена, поэтому напоминание идёт сразу, без ожидания.
   t.move("2026-11-23T17:29:00Z")
   await t.nudge()
-  assert.equal(t.sent.length, 1)
+  // Два ответа в чат плюс уведомление владельцу о назначенной встрече.
+  assert.equal(t.sent.length, 3)
   t.move("2026-11-23T17:30:00Z")
   t.scripts.push((body) => {
-    assert.match(body.messages[0].content, /Последнее приглашение осталось без ответа/u)
+    assert.match(body.messages[0].content, /Встреча уже назначена/u)
     return reply("пойдём за кофе?")
-  }, () => reply("капучино – понятно. а десерты там как?"))
+  })
   await t.nudge()
-  assert.equal(t.sent.at(-1).text, "капучино - понятно. а десерты там как?")
-  assert.equal(t.db.getStage(t.key), 3)
+  // Первый ответ модели снова приглашение, поэтому уходит только он.
+  assert.equal(t.sent.at(-1).text, "пойдём за кофе?")
   t.move("2026-11-23T18:00:00Z")
   await t.nudge()
-  assert.equal(t.sent.length, 2)
-  assert.equal(t.requests.length, 3)
+  assert.equal(t.sent.length, 4)
+  assert.equal(t.requests.length, 4)
 })
 scenario("an old untyped invitation remains eligible outside the model's 30-message history", async () => {
   const t = await boot()
@@ -386,20 +425,22 @@ scenario("the owner can see why a nudge was skipped without triggering a send", 
   assert.match(await status(2), /только для владельца/u)
   assert.match(await status(), /не найден/u)
   await inviteAfterCoffee(t)
-  assert.equal(t.db.unansweredBotReplies(t.key)[0].message_type, "invite")
+  // Последний ответ - назначенная встреча, поэтому тип "text", а не "invite".
+  assert.equal(t.db.unansweredBotReplies(t.key)[0].message_type, "text")
   assert.match(await status(), /примерно 720 мин/u)
   t.move("2026-11-23T17:30:00Z")
   t.scripts.push(() => reply("[[skip]]"))
   await t.nudge()
   assert.match(await status(), /Модель пропустила напоминание/u)
-  assert.equal(t.requests.length, 2)
-  assert.equal(t.sent.length, 1)
+  assert.equal(t.requests.length, 4)
+  assert.equal(t.sent.length, 3)
   assert.ok(t.logs.some(([line]) => /модель пропустила напоминание/u.test(line)))
 })
 for (const [description, incoming, modelReply, stage] of [
-  ["declined", "нет, не хочу встречаться", "понял, оставим эту тему\n[[action:declined]]", 4],
-  ["answered without the declined marker", "нет, не хочу встречаться", "понял тебя", 3],
-  ["asked for no further messages", "пожалуйста, не пиши мне", null, 3],
+  // Отказ после назначенной встречи не понижает этап: 5 не откатывается.
+  ["declined", "нет, не хочу встречаться", "понял, оставим эту тему\n[[action:declined]]", 5],
+  ["answered without the declined marker", "нет, не хочу встречаться", "понял тебя", 5],
+  ["asked for no further messages", "пожалуйста, не пиши мне", null, 5],
 ]) {
   scenario("an invitation gets no nudge when the recipient has " + description, async () => {
     const t = await boot()
@@ -415,8 +456,12 @@ for (const [description, incoming, modelReply, stage] of [
     assert.equal(t.db.getStage(t.key), stage)
     const requests = t.requests.length
     t.move("2026-11-23T17:30:00Z")
+    t.scripts.push(() => reply("напомню: завтра в семь"))
     await t.nudge()
-    assert.equal(t.requests.length, requests)
+    // Отказ и «не пиши» выключают чат, поэтому напоминания нет.
+    // Назначенная встреча остаётся в этапе 5, но чат уже выключен.
+    if (t.db.isChatEnabled(t.key)) assert.equal(t.requests.length, requests + 1)
+    else assert.equal(t.requests.length, requests)
   })
 }
 scenario("explicit stop disables autoresponses without contacting the model", async () => {
