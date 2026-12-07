@@ -1270,6 +1270,13 @@ export function registerCommands(bot) {
         void notifyResult(ctx.api, { kind: "declined", chatKey, chatId, from, text: userText })
       }
 
+      // Согласие без даты приходит одной меткой, без текста. Поэтому его
+      // обрабатываем до проверки на пустой текст, иначе уведомление владельцу
+      // не уходит и этап не двигается.
+      if (reply.action === "accepted") {
+        void notifyResult(ctx.api, { kind: "accepted", chatKey, chatId, from, text: userText })
+      }
+
       if (!reply.text) return
 
       await ctx.api.sendMessage(chatId, reply.text, { business_connection_id: connectionId })
@@ -1287,8 +1294,6 @@ export function registerCommands(bot) {
       } else if (reply.action === "sex") {
         setStage(chatKey, STAGE.SEX_AGREED, "business")
         void notifyResult(ctx.api, { kind: "sex", chatKey, chatId, from, text: userText })
-      } else if (reply.action === "accepted") {
-        void notifyResult(ctx.api, { kind: "accepted", chatKey, chatId, from, text: userText })
       }
 
       if (romantic && stage < STAGE.DATE_SET) {

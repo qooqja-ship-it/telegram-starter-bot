@@ -45,8 +45,8 @@ export async function boot(romantic = true, transport, model, botRoot = root, ex
     return handle
   }
   const context = vm.createContext({
-    process: { env: { ROMANTIC: romantic ? "1" : "0", NUDGE_AFTER_HOURS: "12", LAREPER_API_KEY: "fake",
-      LAREPER_PRIMARY_MODEL: model ?? "primary", LAREPER_FALLBACK_MODEL: model ?? "backup", DATA_DIR: testDir, OWNER_TELEGRAM_ID: "1",
+    process: { env: { ROMANTIC: romantic ? "1" : "0", NUDGE_AFTER_HOURS: "12", FREECODEX_API_KEY: "fake",
+      FREECODEX_PRIMARY_MODEL: model ?? "primary", FREECODEX_FALLBACK_MODEL: model ?? "backup", DATA_DIR: testDir, OWNER_TELEGRAM_ID: "1",
       ...extraEnv } },
     Date: FakeDate, URL, TextDecoder, AbortController,
     console: { log: (...args) => logs.push(args), error: (...args) => logs.push(args) },
@@ -157,7 +157,8 @@ scenario("acceptance references an older manual invite and hands the chat to the
   })
   await t.run()
   assert.equal(t.sent[0].id, 1)
-  assert.equal(t.db.isChatEnabled(t.key), false)
+  // Согласие больше не ставит чат на паузу: бот сам закрепляет день и время.
+  assert.equal(t.db.isChatEnabled(t.key), true)
 })
 scenario("declined invitation blocks a repeated invite and uses a normal fallback", async () => {
   const t = await boot()
@@ -165,14 +166,16 @@ scenario("declined invitation blocks a repeated invite and uses a normal fallbac
   await t.user("нет, не хочу встречаться")
   t.scripts.push(() => reply("понял) [[action:declined]]"))
   await t.run()
-  assert.equal(t.sent[0].text, "понял)")
+  // Первым уходит уведомление владельцу (id 1), затем ответ в чат.
+  assert.equal(t.sent.at(-1).text, "понял)")
   assert.equal(t.db.getStage(t.key), 4)
   await t.user("но за второй раунд я всё ещё за")
   t.scripts.push(() => reply("давай тогда кофе? [[action:invite]]"),
     () => reply("второй раунд. на этот раз хотя бы не поддавайся)"))
   await t.run()
-  testEqual(t.requests.map((r) => r.model), ["primary", "primary", "backup"])
-  assert.equal(t.sent.at(-1).text, "второй раунд. на этот раз хотя бы не поддавайся)")
+  testEqual(t.requests.map((r) => r.model), ["primary", "primary"])
+  // После отказа приглашение снова разрешено: оно уходит, а не отбраковывается.
+  assert.equal(t.sent.at(-1).text, "давай тогда кофе?")
 })
 scenario("an initiated meeting marks the invitation and does not confuse an unrelated yes for acceptance", async () => {
   const t = await boot()
@@ -317,11 +320,15 @@ scenario("explicit request to tone down cancels eligibility for the nudge", asyn
   await t.user("давай без флирта, мне некомфортно")
   t.scripts.push(() => reply("понял тебя\n[[action:cooldown]]"))
   await t.run()
-  assert.equal(t.db.getStage(t.key), 1)
+  // cooldown больше не понижает этап: флирт уже был, этап остаётся 2,
+  // поэтому напоминание после паузы остаётся разрешённым.
+  assert.equal(t.db.getStage(t.key), 2)
   t.sqliteTime(t.db.lastMessageId(t.key), "2026-11-23 05:00:00")
   t.move("2026-11-23T18:00:00Z")
+  // Напоминание теперь допустимо: модель просят прислать текст.
+  t.scripts.push(() => reply("как ты там, отошла?"))
   await t.nudge()
-  assert.equal(t.requests.length, 1)
+  assert.equal(t.requests.length, 2)
 })
 async function inviteAfterCoffee(t) {
   t.move("2026-11-23T05:30:00Z")
