@@ -12,6 +12,7 @@ import {
   NUDGE_STAGES,
   STAGE,
   addMessage,
+  acquaintanceDays,
   chatIdFromKey,
   deleteChat,
   isChatEnabled,
@@ -257,8 +258,12 @@ function systemPromptFor(from, context = {}) {
 
   if (ROMANTIC && ROMANTIC_PROMPT && context.chatKind === "business") {
     const stage = Number(context.stage) || STAGE.TALK
-    const replies = Number(context.replies) || 0
-    const early = replies < MIN_REPLIES_BEFORE_INVITE
+    const days = context.days === null || context.days === undefined ? null : Number(context.days)
+    const pushing = Boolean(context.pushing)
+    const dayWord = days === null ? "первый день" : days < 1
+      ? "первый день"
+      : `${Math.floor(days)} ${plural(Math.floor(days), "день", "дня", "дней")}`
+    const early = days !== null && days < INVITE_AFTER_DAYS
     const status =
       stage >= STAGE.SEX_AGREED
         ? "Встреча назначена, и вы уже договорились, что она останется. Держи этот уровень: говори как с женщиной, которая уже согласилась. Приглашение заново не отправляй."
@@ -271,8 +276,8 @@ function systemPromptFor(from, context = {}) {
               : stage === STAGE.FLIRT_MUTUAL
                 ? "Взаимный флирт уже идёт. Не топчись: пора звать на встречу с конкретным днём и временем."
                 : early
-                  ? `Вы только начали: это её реплика номер ${replies}. На встречу пока не зови, разговаривай и зацепись за деталь.`
-                  : "Активного приглашения в сохранённом состоянии нет. Разговор уже идёт, пора звать на встречу."
+                  ? `Вы знакомы ${dayWord}.${pushing ? " Она сама дала повод: скучно, одна, нечем заняться." : ""} На встречу пока не зови, разговаривай и зацепись за деталь.`
+                  : `Вы знакомы ${dayWord}. Срок уже достаточный, пора звать на встречу с конкретным днём и временем.`
     parts.push(ROMANTIC_PROMPT, status)
   } else if (context.chatKind === "business") {
     parts.push(STYLE_PROMPT || FALLBACK_STYLE)
@@ -304,6 +309,14 @@ const WEEKDAYS = [
   "пятница",
   "суббота",
 ]
+
+function plural(n, one, few, many) {
+  const mod10 = n % 10
+  const mod100 = n % 100
+  if (mod10 === 1 && mod100 !== 11) return one
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return few
+  return many
+}
 
 function nowBlock(now = new Date()) {
   const parts = Object.fromEntries(
@@ -504,16 +517,25 @@ async function callWithFallback(history, systemPrompt = SYSTEM_PROMPT, hooks = {
   return fail()
 }
 
-// Сколько её реплик должно пройти, прежде чем звать на встречу.
-// Приглашение в первом-втором сообщении выглядит как автоответчик: живой
-// человек сначала разговаривает. Считаем только реплики собеседницы.
-// 3 значит: первая и вторая реплики - разговор, на третьей уже можно звать.
-const MIN_REPLIES_BEFORE_INVITE = Number(process.env.MIN_REPLIES_BEFORE_INVITE) || 3
+// Срок знакомства, после которого приглашение уместно.
+// Живой человек не зовёт на встречу в первый день: сначала переписка.
+// По умолчанию неделя. Раньше можно, если она сама дала сильный повод,
+// позже - если разговор идёт вяло.
+const INVITE_AFTER_DAYS = Number(process.env.INVITE_AFTER_DAYS) || 7
+// Насколько рано ещё допустимо звать, если она сама подтолкнула.
+const INVITE_EARLY_DAYS = Number(process.env.INVITE_EARLY_DAYS) || 2
 
 // Сколько её реплик уже было в этой переписке (после последнего сброса).
 // Текущая реплика к этому моменту уже записана, поэтому она входит в счёт.
 function userReplyCount(chatKey) {
   return recentMessages(chatKey, BUSINESS_HISTORY).filter((m) => m.senderType === "user").length
+}
+
+// Подталкивает ли она сама к встрече: скучно, сидит одна, нечем заняться.
+const PUSH_RE = /(?<!\p{L})(?:скучно|скучаю|нечем заняться|сижу одна|одна дома|делать нечего|не с кем|свободна|свободен|освободилась|освободился|давай встретимся|может встретимся)(?!\p{L})/iu
+
+function shePushesToMeet(text) {
+  return PUSH_RE.test(text)
 }
 
 async function generateReply(chatKey, chatType, from, signal) {
@@ -523,13 +545,19 @@ async function generateReply(chatKey, chatType, from, signal) {
   const stage = getStage(chatKey)
   // Текущая реплика уже записана в историю и входит в счёт.
   const replies = userReplyCount(chatKey)
+  const days = acquaintanceDays(chatKey)
+  const pushing = shePushesToMeet(history.at(-1)?.content ?? "")
+  // Звать можно, если знакомы достаточно долго. Раньше срока - только
+  // когда она сама подтолкнула, и не раньше INVITE_EARLY_DAYS.
+  const canInvite = days === null || days >= INVITE_AFTER_DAYS ||
+    (pushing && days >= INVITE_EARLY_DAYS)
   const previous = business
     ? history.findLast((message) => message.senderType !== "user")?.content
     : null
   const comparable = (text) => text.toLowerCase().replace(/[\s.!?,)]+$/u, "").trim()
   const result = await callWithFallback(
     history,
-    systemPromptFor(from, { chatKind: chatType, stage, replies }),
+    systemPromptFor(from, { chatKind: chatType, stage, replies, days, pushing }),
     {
       business,
       signal,
@@ -540,7 +568,7 @@ async function generateReply(chatKey, chatType, from, signal) {
         // отказа и на назначенной встрече приглашение снова допустимо.
         if (stage === STAGE.INVITED && reply.action === "invite") return false
         // Рано звать: пусть модель сначала поговорит.
-        if (reply.action === "invite" && replies < MIN_REPLIES_BEFORE_INVITE) return false
+        if (reply.action === "invite" && !canInvite) return false
         return !reply.text || !previous || comparable(reply.text) !== comparable(previous)
       },
     },

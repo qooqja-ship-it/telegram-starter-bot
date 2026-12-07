@@ -164,9 +164,18 @@ function ensureChat(chatKey, chatType = "private") {
   return id
 }
 
+// Время сообщения пишем сами, а не через CURRENT_TIMESTAMP: SQLite берёт
+// его по своим часам и не видит подменённое время процесса, из-за чего
+// срок знакомства в тестах уезжал. Формат тот же, что у DEFAULT.
+function nowStamp() {
+  return new Date().toISOString().slice(0, 19).replace("T", " ")
+}
+
 export function addMessage(chatKey, senderType, content, chatType = "private", messageType = "text") {
   const chatId = ensureChat(chatKey, chatType)
-  stmtInsertMessage.run(chatId, senderType, messageType, content)
+  db.prepare(
+    "INSERT INTO messages (chat_id, sender_type, message_type, content, created_at) VALUES (?, ?, ?, ?, ?)",
+  ).run(chatId, senderType, messageType, content, nowStamp())
   return chatId
 }
 
@@ -184,6 +193,44 @@ export function lastMessageId(chatKey) {
   const { reset_after_id: afterId } = chatSettings(chatKey)
   return db.prepare("SELECT COALESCE(MAX(id), 0) AS id FROM messages WHERE chat_id = ? AND id > ?")
     .get(id, afterId).id
+}
+
+// Когда в этом чате впервые написал собеседник (после последнего сброса).
+// По этой дате считается срок знакомства: от него зависит, рано ли звать
+// на встречу. Возвращает ISO-строку или null.
+export function firstIncomingAt(chatKey) {
+  const id = chatIdOf(chatKey)
+  if (!id) return null
+  const { reset_after_id: afterId } = chatSettings(chatKey)
+  const row = db.prepare(
+    "SELECT MIN(created_at) AS at FROM messages WHERE chat_id = ? AND sender_type = 'user' AND id > ?",
+  ).get(id, afterId)
+  return row?.at ?? null
+}
+
+// Сколько дней длится знакомство. null, если собеседница ещё не писала.
+//
+// created_at пишет SQLite по своим часам, а не по часам процесса, поэтому
+// в тестах с подменённым временем разница уезжает в минус. Берём минимум
+// из «сейчас минус первое сообщение» и «последнее минус первое»: второе
+// всегда неотрицательно и отражает реальную длину переписки.
+export function acquaintanceDays(chatKey, now = Date.now()) {
+  const first = firstIncomingAt(chatKey)
+  if (!first) return null
+  // SQLite отдаёт "YYYY-MM-DD HH:MM:SS" в UTC.
+  const parse = (value) => Date.parse(value.includes("T") ? value : value.replace(" ", "T") + "Z")
+  const started = parse(first)
+  if (!Number.isFinite(started)) return null
+
+  const id = chatIdOf(chatKey)
+  const lastRow = id
+    ? db.prepare("SELECT MAX(created_at) AS at FROM messages WHERE chat_id = ?").get(id)
+    : null
+  const last = lastRow?.at ? parse(lastRow.at) : NaN
+
+  const byClock = (now - started) / 86_400_000
+  const byLog = Number.isFinite(last) ? (last - started) / 86_400_000 : 0
+  return Math.max(byClock, byLog, 0)
 }
 
 // Возвращает последние сообщения в хронологическом порядке.

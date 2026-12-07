@@ -226,7 +226,7 @@ scenario("wrong voice falls back and an explicit unmarked invitation is register
 })
 scenario("invite is held back on the first replies and allowed once the talk has run", async () => {
   const t = await boot()
-  // Первая реплика: модель зовёт, но рано - срабатывает резервная.
+  // Первый день знакомства: модель зовёт, но рано - срабатывает резервная.
   await t.user("привет")
   t.scripts.push(() => reply("сходим завтра в кино?\n[[action:invite]]"),
     () => reply("привет) как ты"))
@@ -234,7 +234,8 @@ scenario("invite is held back on the first replies and allowed once the talk has
   assert.equal(t.sent.at(-1).text, "привет) как ты")
   assert.notEqual(t.db.getStage(t.key), 3)
 
-  // Вторая реплика: всё ещё рано.
+  // Второй день: всё ещё рано, срок не вышел.
+  t.move("2026-11-24T09:00:00Z")
   await t.user("норм, устала на работе")
   t.scripts.push(() => reply("тогда сходим в субботу вечером, отведу тебя от работы\n[[action:invite]]"),
     () => reply("отведу тебя от работы - звучит уже лучше)"))
@@ -242,12 +243,37 @@ scenario("invite is held back on the first replies and allowed once the talk has
   assert.equal(t.sent.at(-1).text, "отведу тебя от работы - звучит уже лучше)")
   assert.notEqual(t.db.getStage(t.key), 3)
 
-  // Третья реплика: приглашение разрешено и уходит как есть.
+  // Восьмой день: срок вышел, приглашение уходит как есть.
+  t.move("2026-11-30T09:00:00Z")
   await t.user("а что предлагаешь")
   t.scripts.push(() => reply("тогда сходим в субботу вечером, отведу тебя от работы\n[[action:invite]]"))
   await t.run()
   assert.equal(t.sent.at(-1).text, "тогда сходим в субботу вечером, отведу тебя от работы")
   assert.equal(t.db.getStage(t.key), 3)
+})
+scenario("she pushes to meet and the invite is allowed earlier than the default term", async () => {
+  const t = await boot()
+  await t.user("привет")
+  t.scripts.push(() => reply("привет) как ты"))
+  await t.run()
+  // Третий день и явный повод: скучно, сидит одна.
+  t.move("2026-11-25T18:00:00Z")
+  await t.user("скучно, сижу одна, делать нечего")
+  t.scripts.push(() => reply("тогда сходим завтра в восемь, развею\n[[action:invite]]"))
+  await t.run()
+  // Последним уходит уведомление владельцу, ответ в чат - перед ним.
+  assert.ok(t.sent.some((m) => m.text === "тогда сходим завтра в восемь, развею"))
+  // В тексте есть день и время, поэтому этап сразу «встреча назначена».
+  assert.equal(t.db.getStage(t.key), 5)
+})
+scenario("a push on the very first day is still too early", async () => {
+  const t = await boot()
+  await t.user("скучно, сижу одна")
+  t.scripts.push(() => reply("сходим завтра в восемь?\n[[action:invite]]"),
+    () => reply("скучно - это поправимо)"))
+  await t.run()
+  assert.equal(t.sent.at(-1).text, "скучно - это поправимо)")
+  assert.notEqual(t.db.getStage(t.key), 3)
 })
 scenario("404 and truncated SSE both use the backup without leaking partial text", async () => {
   const t = await boot()
