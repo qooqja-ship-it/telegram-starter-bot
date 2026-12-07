@@ -249,10 +249,31 @@ export function isChatEnabled(chatKey) {
   return Boolean(chatSettings(chatKey).enabled)
 }
 
-// Этап знакомства: 0 — обычное общение, 1 — лёгкий флирт,
-// 2 — взаимный флирт, 3 — приглашение отправлено, 4 — от встречи отказались.
+// Этап знакомства:
+//   0 — обычное общение
+//   1 — лёгкий флирт
+//   2 — взаимный флирт
+//   3 — приглашение отправлено, ответа нет
+//   4 — от встречи отказались (приглашение можно повторить позже)
+//   5 — встреча согласована, дата и время названы
+//   6 — договорились о близости (останется, едет, постель)
 // Значение подсказывает модель, но в базу пишется текущее, чтобы
 // бот не прыгал между этапами на каждом сообщении.
+//
+// Этапы 5 и 6 не понижаются: если встреча уже назначена, обычная реплика
+// не должна откатывать состояние назад.
+export const STAGE = {
+  TALK: 0,
+  FLIRT_LIGHT: 1,
+  FLIRT_MUTUAL: 2,
+  INVITED: 3,
+  DECLINED: 4,
+  DATE_SET: 5,
+  SEX_AGREED: 6,
+}
+
+// Этапы, на которых бот сам напоминает о себе после паузы.
+export const NUDGE_STAGES = [STAGE.FLIRT_MUTUAL, STAGE.INVITED, STAGE.DATE_SET, STAGE.SEX_AGREED]
 export function getStage(chatKey) {
   return Number(chatSettings(chatKey).stage) || 0
 }
@@ -261,19 +282,22 @@ export function setStage(chatKey, stage, chatType = "private") {
   const chatId = ensureChat(chatKey, chatType)
   const current = stmtSettings.get(chatId) ?? { enabled: 1, reset_after_id: 0, stage: 0 }
 
+  // Встреча и близость не откатываются назад обычной репликой.
+  const next = current.stage >= STAGE.DATE_SET && stage < STAGE.DATE_SET ? current.stage : stage
+
   saveSettings(chatId, {
     enabled: current.enabled,
     reset_after_id: current.reset_after_id,
-    stage,
+    stage: next,
   })
 
-  if (stage > 0) {
+  if (next > 0) {
     db.prepare(
       "UPDATE chat_settings SET stage_changed_at = CURRENT_TIMESTAMP WHERE chat_id = ?",
     ).run(chatId)
   }
 
-  return stage
+  return next
 }
 
 // Начать историю заново, не удаляя старые сообщения.
@@ -329,6 +353,7 @@ export function listChats(limit = 30) {
     .prepare(`
       SELECT c.chat_key,
              COALESCE(s.enabled, 1) AS enabled,
+             COALESCE(s.stage, 0) AS stage,
              (SELECT COUNT(*) FROM messages m WHERE m.chat_id = c.id) AS messages
       FROM chats c
       LEFT JOIN chat_settings s ON s.chat_id = c.id
@@ -368,7 +393,7 @@ const nudgeChatSelect = `
 `
 const stmtQuietChats = db.prepare(`
   SELECT * FROM (${nudgeChatSelect})
-  WHERE enabled = 1 AND stage IN (2, 3) AND business_connection_id IS NOT NULL
+  WHERE enabled = 1 AND stage IN (2, 3, 5, 6) AND business_connection_id IS NOT NULL
     AND last_sender IN ('owner', 'assistant') AND NOT already_nudged
   ORDER BY last_at ASC
 `)

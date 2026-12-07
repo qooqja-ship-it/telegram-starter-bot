@@ -3,7 +3,14 @@ import fs from "node:fs"
 import path from "node:path"
 import { streamModel } from "./ai.js"
 import {
+  hasMeetingProposal,
+  isReadyReply,
+  parseRomanticReply,
+} from "./replies.js"
+import {
   DATA_DIR,
+  NUDGE_STAGES,
+  STAGE,
   addMessage,
   chatIdFromKey,
   deleteChat,
@@ -24,18 +31,26 @@ import {
   unansweredBotReplies,
 } from "./db.js"
 
-// --- Lareper API -------------------------------------------------------------
-// Один API-ключ используется для обеих моделей.
-// В FadeHost задайте LAREPER_API_KEY, LAREPER_PRIMARY_MODEL и
-// LAREPER_FALLBACK_MODEL. BASE_URL можно не задавать: ниже есть значение по умолчанию.
+// --- FreeCodex API -----------------------------------------------------------
+// Один API-ключ используется для всех моделей.
+// В FadeHost задайте FREECODEX_API_KEY, FREECODEX_PRIMARY_MODEL и
+// FREECODEX_FALLBACK_MODEL. BASE_URL можно не задавать: ниже есть значение по умолчанию.
+//
+// Имена с LAREPER_ тоже читаются: они остались от прежнего поставщика,
+// чтобы старые настройки на хосте не отвалились молча.
 
-const API_BASE_URL = (process.env.LAREPER_BASE_URL || "https://api.lareper.store/v1")
-  .replace(/\/+$/, "")
-const API_KEY = process.env.LAREPER_API_KEY
-const PRIMARY_MODEL = process.env.LAREPER_PRIMARY_MODEL || "glm-5.2-fast-preview"
-const FALLBACK_MODEL = process.env.LAREPER_FALLBACK_MODEL || "deepseek-v4.1-flash"
+const API_BASE_URL = (
+  process.env.FREECODEX_BASE_URL ||
+  process.env.LAREPER_BASE_URL ||
+  "https://freecodex.fun/v1"
+).replace(/\/+$/, "")
+const API_KEY = process.env.FREECODEX_API_KEY || process.env.LAREPER_API_KEY
+const PRIMARY_MODEL =
+  process.env.FREECODEX_PRIMARY_MODEL || process.env.LAREPER_PRIMARY_MODEL || "glm-5.3-flash-abliterated"
+const FALLBACK_MODEL =
+  process.env.FREECODEX_FALLBACK_MODEL || process.env.LAREPER_FALLBACK_MODEL || "deepseek-v4.1-flash-1017"
 // Третья ступень. Если не задана — используется только две.
-const THIRD_MODEL = (process.env.LAREPER_THIRD_MODEL || "").trim()
+const THIRD_MODEL = (process.env.FREECODEX_THIRD_MODEL || process.env.LAREPER_THIRD_MODEL || "").trim()
 
 // Модели в порядке попыток. Повторы и пустые значения убираем,
 // чтобы не тратить время на запрос к той же модели дважды.
@@ -59,9 +74,10 @@ const MAX_TOKENS = Number(process.env.MAX_TOKENS) || 0
 const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS) || 20_000
 const TOTAL_BUDGET_MS = Number(process.env.TOTAL_BUDGET_MS) || 60_000
 
-// Пытаемся отключить у модели пошаговое размышление. Прокси, который не
-// понимает поле, просто его проигнорирует.
-const REASONING_EFFORT = (process.env.REASONING_EFFORT || "none").trim()
+// Пошаговое размышление. FreeCodex принимает low, high, xhigh, max или число,
+// а "none" отдаёт 400: у него это отдельное значение, которого нет в списке.
+// low — самый быстрый режим, для короткой реплики в мессенджере его хватает.
+const REASONING_EFFORT = (process.env.REASONING_EFFORT || "low").trim()
 
 // --- Промт -------------------------------------------------------------------
 // Весь текст промта живёт в prompts/*.md. В коде только сборка: так его
@@ -240,11 +256,19 @@ function systemPromptFor(from, context = {}) {
   if (now) parts.push(now)
 
   if (ROMANTIC && ROMANTIC_PROMPT && context.chatKind === "business") {
-    const status = context.stage === 3
-      ? "Приглашение уже отправлено. Не повторяй его."
-      : context.stage === 4
-        ? "Встречу уже отклонили. Не предлагай её снова. Передай диалог только если собеседник сам прямо предложил встречу."
-        : "Активного приглашения в сохранённом состоянии нет. Учитывай историю, в том числе ручные сообщения владельца."
+    const stage = Number(context.stage) || STAGE.TALK
+    const status =
+      stage >= STAGE.SEX_AGREED
+        ? "Встреча назначена, и вы уже договорились, что она останется. Держи этот уровень: говори как с женщиной, которая уже согласилась. Приглашение заново не отправляй."
+        : stage === STAGE.DATE_SET
+          ? "Встреча уже назначена, дата и время названы. Приглашение заново не отправляй. Дальше веди к тому, что будет после встречи."
+          : stage === STAGE.INVITED
+            ? "Приглашение уже отправлено и ответа нет. Второй раз то же приглашение не повторяй, но через пару реплик можешь позвать снова, с другим днём и местом."
+            : stage === STAGE.DECLINED
+              ? "От встречи уже отказались. Тему не закрывай: через две-три реплики позови снова с другим вариантом."
+              : stage === STAGE.FLIRT_MUTUAL
+                ? "Взаимный флирт уже идёт. Не топчись: пора звать на встречу с конкретным днём и временем."
+                : "Активного приглашения в сохранённом состоянии нет. Учитывай историю, в том числе ручные сообщения владельца."
     parts.push(ROMANTIC_PROMPT, status)
   } else if (context.chatKind === "business") {
     parts.push(STYLE_PROMPT || FALLBACK_STYLE)
@@ -298,7 +322,7 @@ function nowBlock(now = new Date()) {
 }
 
 
-// --- Запрос к Lareper --------------------------------------------------------
+// --- Запрос к FreeCodex --------------------------------------------------------
 
 function normalize(history) {
   // Ограничиваем контекст по количеству и по объёму, идя с конца,
@@ -350,7 +374,7 @@ function businessHistory(history) {
 // первый токен, но текст в чат не отдаём: собираем ответ целиком.
 async function callModel(model, history, systemPrompt = SYSTEM_PROMPT, hooks = {}) {
   if (!API_KEY) {
-    throw new Error("LAREPER_API_KEY не задан в переменных окружения FadeHost.")
+    throw new Error("FREECODEX_API_KEY не задан в переменных окружения FadeHost.")
   }
 
   // Таймаут не длиннее остатка общего бюджета: иначе последняя модель
@@ -390,7 +414,7 @@ async function callModel(model, history, systemPrompt = SYSTEM_PROMPT, hooks = {
     }
 
     console.log(
-      `[Lareper] ${model}: ответ за ${Date.now() - startedAt} мс` +
+      `[FreeCodex] ${model}: ответ за ${Date.now() - startedAt} мс` +
         (firstTokenAt ? `, первый токен за ${firstTokenAt - startedAt} мс` : "") +
         `, символов ${answer.length}`,
     )
@@ -447,7 +471,7 @@ async function callWithFallback(history, systemPrompt = SYSTEM_PROMPT, hooks = {
           throw new Error("модель вернула черновик или нарушила формат ответа")
         }
         if (model !== MODELS[0]) {
-          console.log(`[Lareper] сработала резервная модель: ${model}`)
+          console.log(`[FreeCodex] сработала резервная модель: ${model}`)
         }
         return { answer, model }
       } catch (error) {
@@ -457,11 +481,11 @@ async function callWithFallback(history, systemPrompt = SYSTEM_PROMPT, hooks = {
             !MAX_TOKENS && maxTokens === 1024 &&
             Date.now() - modelStartedAt < modelBudget && Date.now() - startedAt < TOTAL_BUDGET_MS) {
           maxTokens = 2048
-          console.log(`[Lareper] ${model}: ответ обрезан, повтор с лимитом ${maxTokens}`)
+          console.log(`[FreeCodex] ${model}: ответ обрезан, повтор с лимитом ${maxTokens}`)
           continue
         }
 
-        console.error(`[Lareper] ${model} недоступна:`, error.message)
+        console.error(`[FreeCodex] ${model} недоступна:`, error.message)
 
         errors.push(`${model}: ${error.message}`)
 
@@ -474,48 +498,6 @@ async function callWithFallback(history, systemPrompt = SYSTEM_PROMPT, hooks = {
   }
 
   return fail()
-}
-
-function isReadyReply(text) {
-  const reasoningTag = /<\/?(?:think|thinking|analysis|reasoning)\b/i
-  const editorNote = /(?:^|\n)\s*(?:hmm\b|(?:rewrite|revised(?: (?:answer|reply|version))?|final answer|draft|analysis|reasoning|thinking|черновик|исправленный вариант|финальный ответ|перепишу)\s*:)/iu
-  const genderEnding = /\((?:а|ась|ся|ая|ый|ен|на|ла)\)/iu
-  return Boolean(text) && !text.includes("[[") &&
-    !reasoningTag.test(text) && !editorNote.test(text) && !genderEnding.test(text)
-}
-
-function hasMeetingProposal(text) {
-  const jointAction = /^(?:(?:ну|тогда|может|давай|лучше)[,\s]+)*(?:встретимся|увидимся|сходим|пойд[её]м\s+(?:в|на|за|туда|гулять|вместе|вдво[её]м)|прогуляемся|потанцуем|спо[её]м\s+в\s+караоке|сыграем\s+в\s+(?:бильярд|боулинг)|выпьем\s+(?:там\s+)?кофе)(?!\p{L})/iu
-  const invitation = /(?<!\p{L})(?:давай|хочешь|предлагаю)(?!\p{L})[^.!?\n]{0,70}(?<!\p{L})(?:встретиться|увидеться|сходить|пойти|прогуляться|потанцевать|выпить\s+кофе|на\s+(?:кофе|танцы|прогулку|выставку|концерт)|кофе\s+вдво[её]м|проверим\s+за\s+кофе)(?!\p{L})/iu
-  const shortCoffee = /(?<!\p{L})давай\s+(?:(?:тогда|лучше)\s+)?кофе\s*[,?!.)]*$/iu
-  return (text.match(/[^.!?\n]+\??/gu) ?? []).some((part) => {
-    const clause = part.trim()
-    const proposal = jointAction.exec(clause) || invitation.exec(clause) || shortCoffee.exec(clause)
-    if (!proposal) return false
-    const lead = clause.slice(0, proposal.index)
-    return !/(?:^|[^\p{L}])(?:если|когда|вряд\s+ли|не|может\s+быть)\s*$/iu.test(lead) &&
-      !/^(?:\s+ли(?!\p{L})|\s+с ума(?!\p{L}))/iu.test(clause.slice(proposal.index + proposal[0].length)) &&
-      !/^(?:увидимся|встретимся)[\s)]*$/iu.test(clause) &&
-      !/(?<!\p{L})(?:онлайн|в чате|по видеосвязи)(?!\p{L})/iu.test(clause) &&
-      !/(?<!\p{L})давай\s+не(?!\p{L})/iu.test(clause)
-  })
-}
-
-function parseRomanticReply(answer) {
-  const marker = /\s*\[\[action:(reply|flirt|cooldown|invite|accepted|declined|stop)\]\]\s*$/u.exec(answer)
-  const text = marker ? answer.slice(0, marker.index).trim() : answer.trim()
-  const action = marker?.[1] ?? "reply"
-  if ((text && !isReadyReply(text)) || (["reply", "flirt", "cooldown", "invite"].includes(action) && !text) ||
-      (["accepted", "stop"].includes(action) && text)) return null
-  // Проверяем характерные случаи, когда модель продолжает за собеседницу.
-  const wrongVoice = /(?:^|\n)\s*(?:она|собеседница)\s*:|(?<!\p{L})я\s+(?:(?:бы|уже|тоже|сама|очень|просто)\s+)*(?:сама|готова|рада|согласна|зашла|ходила|устала|подумала|хотела|решила|сказала)(?!\p{L})|(?<!\p{L})(?:проверить|попробовать|посмотреть|убедиться|выяснить)\s+самой(?!\p{L})/iu
-  if (wrongVoice.test(text)) return null
-  // Состояние встречи меняется по отправленной реплике, даже если метку забыли.
-  if (["invite", "reply", "flirt"].includes(action)) {
-    if (hasMeetingProposal(text)) return { action: "invite", text }
-    if (action === "invite") return { action: "reply", text }
-  }
-  return { action, text }
 }
 
 async function generateReply(chatKey, chatType, from, signal) {
@@ -535,7 +517,10 @@ async function generateReply(chatKey, chatType, from, signal) {
       signal,
       validate: (answer) => {
         const reply = romantic ? parseRomanticReply(answer) : isReadyReply(answer) && { text: answer }
-        return Boolean(reply) && !(stage >= 3 && reply.action === "invite") &&
+        // На этапе «приглашение отправлено» повтор запрещён, но на этапе
+        // отказа и на назначенной встрече приглашение снова допустимо.
+        const inviteBlocked = stage === STAGE.INVITED && reply?.action === "invite"
+        return Boolean(reply) && !inviteBlocked &&
           (!reply.text || !previous || comparable(reply.text) !== comparable(previous))
       },
     },
@@ -665,10 +650,67 @@ async function notifyOwner(api, text, from, chatLabel, originalMessage = null) {
   }
 }
 
+// --- Уведомления о результате -------------------------------------------------
+// Отдельно от «важных слов». Владельцу нужно знать не про суд и деньги,
+// а про то, чем кончилось дело: назначена встреча или уже договорились
+// о близости. Такие уведомления идут всегда, без кулдауна и без ключевых слов.
+
+const RESULT_TITLES = {
+  accepted: "согласилась на встречу",
+  date_set: "встреча назначена",
+  sex: "договорились о близости",
+  declined: "отказала",
+  stop: "попросила больше не писать",
+}
+
+function personLabel(from, chatId) {
+  const name = [from?.first_name, from?.last_name].filter(Boolean).join(" ").trim()
+  const username = from?.username ? `@${from.username}` : null
+  return [name, username].filter(Boolean).join(" ") || `ID ${chatId}`
+}
+
+// Последние реплики для контекста: владелец должен видеть, из чего вышло
+// согласие, а не только сухую строку.
+function dialogTail(chatKey, limit = 6) {
+  return recentMessages(chatKey, limit)
+    .map(({ content, senderType }) => {
+      const who = senderType === "user" ? "Она" : senderType === "owner" ? "Ты" : "Бот"
+      return `${who}: ${content.slice(0, 300)}`
+    })
+    .join("\n")
+}
+
+async function notifyResult(api, { kind, chatKey, chatId, from, text }) {
+  if (!OWNER_TELEGRAM_ID) return
+  const title = RESULT_TITLES[kind]
+  if (!title) return
+
+  const lines = [
+    `${title}`,
+    `чат: ${personLabel(from, chatId)} (ID ${chatId})`,
+    "",
+    dialogTail(chatKey),
+  ]
+  if (kind === "date_set" || kind === "sex") {
+    lines.push("", "дальше переписку ведёшь сам.", `вернуть бота: /on ${chatId}`)
+  } else if (kind === "declined") {
+    lines.push("", "бот продолжит и позовёт снова с другим вариантом.")
+  } else if (kind === "stop") {
+    lines.push("", `включить обратно: /on ${chatId}`)
+  }
+  if (text) lines.push("", `её последнее: ${text.slice(0, 300)}`)
+
+  try {
+    await api.sendMessage(OWNER_TELEGRAM_ID, lines.join("\n"))
+  } catch (error) {
+    console.error("[result] уведомление не ушло:", error.message)
+  }
+}
+
 function modelInfo() {
   return [
     ...MODELS.map((model, index) => `${["Основная", "Резервная", "Третья"][index] ?? `${index + 1}-я`} модель: ${model}`),
-    "API: Lareper",
+    "API: FreeCodex",
   ].join("\n")
 }
 
@@ -730,12 +772,11 @@ function nudgeDisabledReason() {
 
 function nudgeWaitReason(chat) {
   if (!chat.enabled) return "Автоответы в этом чате выключены."
-  if (chat.stage === 4) return "Встречу уже отклонили."
-  if (![2, 3].includes(chat.stage)) return "Взаимный флирт или приглашение ещё не зарегистрированы."
+  if (!NUDGE_STAGES.includes(chat.stage)) return "Взаимный флирт, приглашение или встреча ещё не зарегистрированы."
   if (!chat.business_connection_id || !chat.business_incoming_at) return "Нет сохранённого входящего Business-сообщения."
   if (chat.already_nudged) return "После последнего входящего напоминание уже отправлялось."
   if (!["owner", "assistant"].includes(chat.last_sender)) return "Последняя реплика не от бота или владельца."
-  if (chat.stage === 3 && !unansweredBotReplies(chat.chat_key).some(({ content, message_type: type }) =>
+  if (chat.stage === STAGE.INVITED && !unansweredBotReplies(chat.chat_key).some(({ content, message_type: type }) =>
     type === "invite" || (type === "text" && hasMeetingProposal(content)),
   )) return "После последнего входящего бот не отправлял приглашение."
   if (!withinReplyWindow(chat.business_incoming_at)) return "С последнего входящего прошло 24 часа. Окно Telegram закрыто."
@@ -759,7 +800,7 @@ async function runNudge(api, chat) {
   const chatId = chatIdFromKey(chatKey)
   if (!chatId) return false
 
-  const eligible = () => isChatEnabled(chatKey) && [2, 3].includes(getStage(chatKey)) &&
+  const eligible = () => isChatEnabled(chatKey) && NUDGE_STAGES.includes(getStage(chatKey)) &&
     lastMessageId(chatKey) === lastId && withinReplyWindow(chat.business_incoming_at) && !isQuietTime()
   if (!eligible()) return false
 
@@ -772,12 +813,21 @@ async function runNudge(api, chat) {
     if (!eligible()) return false
     const history = recentMessages(chatKey, BUSINESS_HISTORY)
     const prompt = [BUSINESS_SYSTEM_PROMPT, STYLE_PROMPT || FALLBACK_STYLE, nowBlock(), REENGAGE_PROMPT]
-    if (chat.stage === 3) {
-      prompt.push("Последнее приглашение осталось без ответа. Не повторяй его и не спрашивай, решила ли она. Если есть повод, вернись к прежней теме.")
+    if (chat.stage === STAGE.INVITED) {
+      prompt.push("Последнее приглашение осталось без ответа. Не повторяй его дословно: подколи коротко и предложи другой день или другое место.")
+    }
+    if (chat.stage === STAGE.DATE_SET) {
+      prompt.push("Встреча уже назначена. Напомни одной фразой и закрепи: день, время, что дальше.")
+    }
+    if (chat.stage === STAGE.SEX_AGREED) {
+      prompt.push("О близости уже договорились. Напомни одной фразой, что ждёшь, и не размывай это бытовухой.")
     }
     const { answer } = await callWithFallback(history, prompt.join("\n\n"), {
       business: true,
-      validate: (text) => text === "[[skip]]" || (isReadyReply(text) && !hasMeetingProposal(text)),
+      // На этапе «приглашение отправлено» повтор приглашения не нужен,
+      // а на назначенной встрече напоминание как раз и должно её называть.
+      validate: (text) => text === "[[skip]]" ||
+        (isReadyReply(text) && (chat.stage === STAGE.INVITED ? !hasMeetingProposal(text) : true)),
     })
     if (answer === "[[skip]]") {
       console.log(`[nudge] ${chatKey}: модель пропустила напоминание для этой паузы`)
@@ -914,13 +964,14 @@ export function registerCommands(bot) {
     const { chats, messages } = stats()
     return ctx.reply(
       [
-        API_KEY ? "Lareper API-ключ: настроен" : "Lareper API-ключ: НЕ НАСТРОЕН",
+        API_KEY ? "FreeCodex API-ключ: настроен" : "FreeCodex API-ключ: НЕ НАСТРОЕН",
         ...modelInfo().split("\n"),
         `База: ${DATA_DIR}`,
         `Чатов в базе: ${chats}, сообщений: ${messages}`,
         `В этом диалоге: ${messageCount(`${ctx.chat.id}:${ctx.from.id}`)}`,
         `Режим: ${IMPERSONATE ? `от имени ${OWNER_NAME}` : "ИИ-помощник"}`,
         `Романтический стиль Business: ${ROMANTIC && ROMANTIC_PROMPT ? "включён" : "выключен"}`,
+        `Этап в этом чате: ${getStage(`biz:${ctx.chat.id}`)}`,
         !nudgeDisabledReason()
           ? `Сообщение после тишины: от ${NUDGE_AFTER_HOURS} ч, повтор не раньше ${NUDGE_COOLDOWN_HOURS} ч`
           : "Сообщение после тишины: выключено",
@@ -1017,7 +1068,7 @@ export function registerCommands(bot) {
     if (!rows.length) return ctx.reply("Пока ни одного чата в базе.")
     const lines = rows.map(
       (row) =>
-        `${row.chat_key} · ${row.enabled ? "вкл" : "ВЫКЛ"} · ${row.messages} сообщ.`,
+        `${row.chat_key} · ${row.enabled ? "вкл" : "ВЫКЛ"} · этап ${row.stage} · ${row.messages} сообщ.`,
     )
     return ctx.reply(
       [
@@ -1099,7 +1150,7 @@ export function registerCommands(bot) {
       }
       if (alerting) await alerting
     } catch (error) {
-      console.error("[Lareper error]", error.message)
+      console.error("[FreeCodex error]", error.message)
       await ctx.reply(
         "Не удалось получить ответ от ИИ. Попробуй немного позже.\n\n" +
           `Причина: ${error.message.slice(0, 700)}`,
@@ -1149,6 +1200,15 @@ export function registerCommands(bot) {
 
     if (!fromOwner) rememberBusinessIncoming(chatKey, connectionId, message.date)
     addMessage(chatKey, fromOwner ? "owner" : "user", content, "business")
+
+    // Владелец ответил сам: бот больше не дожимает встречу, но и не забывает,
+    // что она назначена. Этапы 5 и 6 остаются, остальные сбрасываются,
+    // чтобы после ручной реплики бот не повторял приглашение.
+    if (fromOwner) {
+      const current = getStage(chatKey)
+      if (current < STAGE.DATE_SET) setStage(chatKey, STAGE.TALK, "business")
+    }
+
     const revision = lastMessageId(chatKey)
 
     const pending = pendingBusinessReplies.get(chatKey)
@@ -1201,39 +1261,40 @@ export function registerCommands(bot) {
 
       if (reply.action === "stop") {
         setChatEnabled(chatKey, false, "business")
+        void notifyResult(ctx.api, { kind: "stop", chatKey, chatId, from, text: userText })
         return
       }
 
-      if (reply.action === "accepted") {
-        const history = recentMessages(chatKey, 5)
-        const name = [from.first_name, from.last_name].filter(Boolean).join(" ")
-        const person = [name, from.username && `@${from.username}`].filter(Boolean).join(" ")
-        const context = history.map(({ content, senderType }) =>
-          `${senderType === "user" ? "Собеседник" : senderType === "owner" ? "Ты" : "Бот"}: ${content.slice(0, 350)}`,
-        ).join("\n")
-        setChatEnabled(chatKey, false, "business")
-        await ctx.api.sendMessage(connection.user.id, [
-          "Можно продолжить разговор о встрече. Бот поставил диалог на паузу.",
-          `Чат: ${person || chatId} (ID ${chatId})`,
-          "",
-          context,
-          "",
-          `Возобновить автоответы: /on ${chatId}`,
-        ].join("\n"))
-        return
+      if (reply.action === "declined") {
+        setStage(chatKey, STAGE.DECLINED, "business")
+        void notifyResult(ctx.api, { kind: "declined", chatKey, chatId, from, text: userText })
       }
 
-      if (reply.action === "declined") setStage(chatKey, 4, "business")
       if (!reply.text) return
 
       await ctx.api.sendMessage(chatId, reply.text, { business_connection_id: connectionId })
       addMessage(chatKey, "assistant", reply.text, "business", reply.action === "invite" ? "invite" : "text")
-      if (reply.action === "invite") setStage(chatKey, 3, "business")
-      if (stage < 3 && romantic) {
-        if (reply.action === "flirt" && stage !== 2) setStage(chatKey, 2, "business")
-        if (reply.action === "cooldown" || (stage === 0 && reply.action === "reply")) {
-          setStage(chatKey, 1, "business")
-        }
+
+      // Порядок важен: близость перекрывает назначенную встречу, встреча
+      // перекрывает приглашение. setStage сам не откатывает этапы 5 и 6.
+      // Согласие без даты этап не двигает: он и так «приглашение отправлено»,
+      // а следующая реплика должна закрепить день и время.
+      if (reply.action === "invite") {
+        setStage(chatKey, STAGE.INVITED, "business")
+      } else if (reply.action === "date_set") {
+        setStage(chatKey, STAGE.DATE_SET, "business")
+        void notifyResult(ctx.api, { kind: "date_set", chatKey, chatId, from, text: userText })
+      } else if (reply.action === "sex") {
+        setStage(chatKey, STAGE.SEX_AGREED, "business")
+        void notifyResult(ctx.api, { kind: "sex", chatKey, chatId, from, text: userText })
+      } else if (reply.action === "accepted") {
+        void notifyResult(ctx.api, { kind: "accepted", chatKey, chatId, from, text: userText })
+      }
+
+      if (romantic && stage < STAGE.DATE_SET) {
+        if (reply.action === "flirt" && stage !== STAGE.FLIRT_MUTUAL) setStage(chatKey, STAGE.FLIRT_MUTUAL, "business")
+        // cooldown не понижает этап: если флирт уже был, он никуда не делся.
+        if (stage === STAGE.TALK && reply.action === "reply") setStage(chatKey, STAGE.FLIRT_LIGHT, "business")
       }
     }
 
