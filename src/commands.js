@@ -32,26 +32,36 @@ import {
   unansweredBotReplies,
 } from "./db.js"
 
-// --- FreeCodex API -----------------------------------------------------------
-// Один API-ключ используется для всех моделей.
-// В FadeHost задайте FREECODEX_API_KEY, FREECODEX_PRIMARY_MODEL и
-// FREECODEX_FALLBACK_MODEL. BASE_URL можно не задавать: ниже есть значение по умолчанию.
+// --- Поставщик API -----------------------------------------------------------
+// OpenAI-совместимый /chat/completions. Один ключ на все модели.
 //
-// Имена с LAREPER_ тоже читаются: они остались от прежнего поставщика,
-// чтобы старые настройки на хосте не отвалились молча.
+// В FadeHost достаточно задать API_KEY. Адрес и модели уже прописаны ниже,
+// переопределяются через API_BASE_URL, PRIMARY_MODEL, FALLBACK_MODEL.
+//
+// Старые имена FREECODEX_* и LAREPER_* тоже читаются: они остались от
+// прошлых поставщиков, чтобы настройки на хосте не отвалились молча.
 
 const API_BASE_URL = (
+  process.env.API_BASE_URL ||
   process.env.FREECODEX_BASE_URL ||
   process.env.LAREPER_BASE_URL ||
-  "https://freecodex.fun/v1"
+  "https://31.77.197.234.sslip.io/v1"
 ).replace(/\/+$/, "")
-const API_KEY = process.env.FREECODEX_API_KEY || process.env.LAREPER_API_KEY
+const API_KEY = process.env.API_KEY || process.env.FREECODEX_API_KEY || process.env.LAREPER_API_KEY
 const PRIMARY_MODEL =
-  process.env.FREECODEX_PRIMARY_MODEL || process.env.LAREPER_PRIMARY_MODEL || "glm-5.3-flash-abliterated"
+  process.env.PRIMARY_MODEL ||
+  process.env.FREECODEX_PRIMARY_MODEL ||
+  process.env.LAREPER_PRIMARY_MODEL ||
+  "GLM-5.3-flash"
 const FALLBACK_MODEL =
-  process.env.FREECODEX_FALLBACK_MODEL || process.env.LAREPER_FALLBACK_MODEL || "deepseek-v4.1-flash-1017"
+  process.env.FALLBACK_MODEL ||
+  process.env.FREECODEX_FALLBACK_MODEL ||
+  process.env.LAREPER_FALLBACK_MODEL ||
+  "deepseek-v4.1-flash"
 // Третья ступень. Если не задана — используется только две.
-const THIRD_MODEL = (process.env.FREECODEX_THIRD_MODEL || process.env.LAREPER_THIRD_MODEL || "").trim()
+const THIRD_MODEL = (
+  process.env.THIRD_MODEL || process.env.FREECODEX_THIRD_MODEL || process.env.LAREPER_THIRD_MODEL || ""
+).trim()
 
 // Модели в порядке попыток. Повторы и пустые значения убираем,
 // чтобы не тратить время на запрос к той же модели дважды.
@@ -75,10 +85,10 @@ const MAX_TOKENS = Number(process.env.MAX_TOKENS) || 0
 const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS) || 20_000
 const TOTAL_BUDGET_MS = Number(process.env.TOTAL_BUDGET_MS) || 60_000
 
-// Пошаговое размышление. FreeCodex принимает low, high, xhigh, max или число,
-// а "none" отдаёт 400: у него это отдельное значение, которого нет в списке.
-// low — самый быстрый режим, для короткой реплики в мессенджере его хватает.
-const REASONING_EFFORT = (process.env.REASONING_EFFORT || "low").trim()
+// Пошаговое размышление. По умолчанию не отправляем: не всякий шлюз понимает
+// это поле, а лишний параметр — это лишний повод для 400. Задаётся явно:
+// REASONING_EFFORT=low (или high/xhigh/max), и тогда уходит в запросе.
+const REASONING_EFFORT = (process.env.REASONING_EFFORT || "").trim()
 
 // --- Промт -------------------------------------------------------------------
 // Весь текст промта живёт в prompts/*.md. В коде только сборка: так его
@@ -339,7 +349,7 @@ function nowBlock(now = new Date()) {
 }
 
 
-// --- Запрос к FreeCodex --------------------------------------------------------
+// --- Запрос к модели ---
 
 function normalize(history) {
   // Ограничиваем контекст по количеству и по объёму, идя с конца,
@@ -391,7 +401,7 @@ function businessHistory(history) {
 // первый токен, но текст в чат не отдаём: собираем ответ целиком.
 async function callModel(model, history, systemPrompt = SYSTEM_PROMPT, hooks = {}) {
   if (!API_KEY) {
-    throw new Error("FREECODEX_API_KEY не задан в переменных окружения FadeHost.")
+    throw new Error("API_KEY не задан в переменных окружения FadeHost.")
   }
 
   // Таймаут не длиннее остатка общего бюджета: иначе последняя модель
@@ -431,7 +441,7 @@ async function callModel(model, history, systemPrompt = SYSTEM_PROMPT, hooks = {
     }
 
     console.log(
-      `[FreeCodex] ${model}: ответ за ${Date.now() - startedAt} мс` +
+      `[AI] ${model}: ответ за ${Date.now() - startedAt} мс` +
         (firstTokenAt ? `, первый токен за ${firstTokenAt - startedAt} мс` : "") +
         `, символов ${answer.length}`,
     )
@@ -462,6 +472,10 @@ async function callWithFallback(history, systemPrompt = SYSTEM_PROMPT, hooks = {
     const deepseek = /(?:^|\/)deepseek[-/]/i.test(model)
     let maxTokens = MAX_TOKENS || (deepseek ? 1024 : 200)
     const modelStartedAt = Date.now()
+    // Шлюзы по-разному относятся к регистру в названии модели. Если 404,
+    // пробуем то же имя в нижнем регистре, прежде чем уходить на резервную.
+    let attemptModel = model
+    let aliasTried = attemptModel === attemptModel.toLowerCase()
     // В Business оставляем часть бюджета каждой резервной модели.
     const modelShare = hooks.business
       ? (TOTAL_BUDGET_MS - (modelStartedAt - startedAt)) / (modelsLeft + 1)
@@ -478,7 +492,7 @@ async function callWithFallback(history, systemPrompt = SYSTEM_PROMPT, hooks = {
       }
       if (modelRemaining <= 0) break
       try {
-        const rawAnswer = await callModel(model, messages, systemPrompt, {
+        const rawAnswer = await callModel(attemptModel, messages, systemPrompt, {
           ...hooks,
           maxTokens,
           timeoutMs: Math.min(totalRemaining, modelRemaining),
@@ -488,7 +502,7 @@ async function callWithFallback(history, systemPrompt = SYSTEM_PROMPT, hooks = {
           throw new Error("модель вернула черновик или нарушила формат ответа")
         }
         if (model !== MODELS[0]) {
-          console.log(`[FreeCodex] сработала резервная модель: ${model}`)
+          console.log(`[AI] сработала резервная модель: ${model}`)
         }
         return { answer, model }
       } catch (error) {
@@ -498,11 +512,19 @@ async function callWithFallback(history, systemPrompt = SYSTEM_PROMPT, hooks = {
             !MAX_TOKENS && maxTokens === 1024 &&
             Date.now() - modelStartedAt < modelBudget && Date.now() - startedAt < TOTAL_BUDGET_MS) {
           maxTokens = 2048
-          console.log(`[FreeCodex] ${model}: ответ обрезан, повтор с лимитом ${maxTokens}`)
+          console.log(`[AI] ${model}: ответ обрезан, повтор с лимитом ${maxTokens}`)
           continue
         }
 
-        console.error(`[FreeCodex] ${model} недоступна:`, error.message)
+        // Шлюз не знает модели в таком регистре: пробуем нижний, один раз.
+        if (error.status === 404 && !aliasTried) {
+          aliasTried = true
+          attemptModel = model.toLowerCase()
+          console.log(`[AI] ${model}: 404, пробую как ${attemptModel}`)
+          continue
+        }
+
+        console.error(`[AI] ${model} недоступна:`, error.message)
 
         errors.push(`${model}: ${error.message}`)
 
@@ -758,7 +780,7 @@ async function notifyResult(api, { kind, chatKey, chatId, from, text }) {
 function modelInfo() {
   return [
     ...MODELS.map((model, index) => `${["Основная", "Резервная", "Третья"][index] ?? `${index + 1}-я`} модель: ${model}`),
-    "API: FreeCodex",
+    "API: OpenAI-совместимый шлюз",
   ].join("\n")
 }
 
@@ -1012,7 +1034,7 @@ export function registerCommands(bot) {
     const { chats, messages } = stats()
     return ctx.reply(
       [
-        API_KEY ? "FreeCodex API-ключ: настроен" : "FreeCodex API-ключ: НЕ НАСТРОЕН",
+        API_KEY ? "API-ключ: настроен" : "API-ключ: НЕ НАСТРОЕН",
         ...modelInfo().split("\n"),
         `База: ${DATA_DIR}`,
         `Чатов в базе: ${chats}, сообщений: ${messages}`,
@@ -1198,7 +1220,7 @@ export function registerCommands(bot) {
       }
       if (alerting) await alerting
     } catch (error) {
-      console.error("[FreeCodex error]", error.message)
+      console.error("[AI error]", error.message)
       await ctx.reply(
         "Не удалось получить ответ от ИИ. Попробуй немного позже.\n\n" +
           `Причина: ${error.message.slice(0, 700)}`,

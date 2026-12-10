@@ -1,5 +1,5 @@
 // Сравнение моделей на промпте бота. Ключ и адрес берутся из окружения
-// процесса, как у самого бота: FREECODEX_API_KEY и FREECODEX_BASE_URL.
+// процесса, как у самого бота: API_KEY и API_BASE_URL.
 //
 // Запуск: node scripts/bench-models.mjs <модель> [<модель> ...]
 //
@@ -8,15 +8,16 @@
 
 import fs from "node:fs"
 
-const KEY = process.env.FREECODEX_API_KEY || process.env.LAREPER_API_KEY
+const KEY = process.env.API_KEY || process.env.FREECODEX_API_KEY || process.env.LAREPER_API_KEY
 const BASE = (
+  process.env.API_BASE_URL ||
   process.env.FREECODEX_BASE_URL ||
   process.env.LAREPER_BASE_URL ||
-  "https://freecodex.fun/v1"
+  "https://31.77.197.234.sslip.io/v1"
 ).replace(/\/+$/, "")
 
 if (!KEY) {
-  console.error("нужен FREECODEX_API_KEY в окружении")
+  console.error("нужен API_KEY в окружении")
   process.exit(1)
 }
 
@@ -42,7 +43,7 @@ async function run(model, [, lines]) {
         model,
         temperature: 0.7,
         max_tokens: 200,
-        reasoning_effort: process.env.REASONING_EFFORT || "low",
+        ...(process.env.REASONING_EFFORT ? { reasoning_effort: process.env.REASONING_EFFORT } : {}),
         messages: [{ role: "system", content: prompt }, ...history],
       }),
       signal: AbortSignal.timeout(60_000),
